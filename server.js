@@ -1249,9 +1249,10 @@ function resolveOpenAiCompatConfig(provider) {
   }
   if (provider === 'ollama') {
     // Local + open-source: no API key needed, but require an explicit opt-in
-    // (OLLAMA_BASE_URL or OLLAMA_ENABLED) so triage doesn't silently report
+    // (OLLAMA_BASE_URL or OLLAMA_ENABLED=true) so triage doesn't silently report
     // "configured" against a default localhost URL nobody set up.
-    if (!process.env.OLLAMA_BASE_URL && !process.env.OLLAMA_ENABLED) return null;
+    const ollamaEnabled = (process.env.OLLAMA_ENABLED || '').trim().toLowerCase() === 'true';
+    if (!process.env.OLLAMA_BASE_URL && !ollamaEnabled) return null;
     return { provider, model, apiKey: process.env.OLLAMA_API_KEY || 'ollama', baseURL: process.env.OLLAMA_BASE_URL || d.baseURL };
   }
   if (provider === 'custom') {
@@ -1270,9 +1271,11 @@ const TRIAGE_PROVIDER_ORDER = ['anthropic', 'openai', 'openrouter', 'ollama', 'c
 // BYOK provider *is* set without any code change.
 function resolveTriageProvider() {
   const pinned = (process.env.TRIAGE_PROVIDER || '').toLowerCase().trim();
-  const order = pinned && TRIAGE_PROVIDER_ORDER.includes(pinned)
-    ? [pinned, ...TRIAGE_PROVIDER_ORDER.filter((p) => p !== pinned)]
-    : TRIAGE_PROVIDER_ORDER;
+  // An unsupported pin (typo'd provider name) must fail closed, not silently
+  // auto-detect — otherwise a misconfigured TRIAGE_PROVIDER could route
+  // security-triage payloads to a provider the operator never intended.
+  if (pinned && !TRIAGE_PROVIDER_ORDER.includes(pinned)) return null;
+  const order = pinned ? [pinned] : TRIAGE_PROVIDER_ORDER;
   for (const provider of order) {
     if (provider === 'anthropic') {
       if (isAnthropicConfigured()) return { provider: 'anthropic', model: process.env.TRIAGE_MODEL || TRIAGE_PROVIDER_DEFAULTS.anthropic.model };
@@ -1280,7 +1283,6 @@ function resolveTriageProvider() {
       const cfg = resolveOpenAiCompatConfig(provider);
       if (cfg) return cfg;
     }
-    if (pinned === provider) break; // pinned provider not configured — fall through to auto-detect
   }
   return null;
 }
@@ -1460,7 +1462,7 @@ app.post('/api/triage', async (req, res) => {
     if (!result) {
       return res.status(503).json({
         success: false,
-        error: 'AI triage is not configured on this server. Set an API key for one supported provider (ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, OLLAMA_BASE_URL, or CUSTOM_AI_BASE_URL) — see .env.example.',
+        error: 'AI triage is not configured on this server. Set an API key for one supported provider (ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, OLLAMA_BASE_URL or OLLAMA_ENABLED=true, or CUSTOM_AI_BASE_URL) — see .env.example.',
       });
     }
     let parsed;

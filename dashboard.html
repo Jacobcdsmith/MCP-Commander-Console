@@ -6910,7 +6910,7 @@
             } else {
                 btn.disabled = true;
                 btn.title = 'AI triage unavailable — no provider configured';
-                hint.innerHTML = `AI triage unavailable — set an API key for any supported provider (<code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, a local <code>OLLAMA_BASE_URL</code>, or <code>CUSTOM_AI_BASE_URL</code>) in <code>.env</code> to enable — see <code>.env.example</code>.`;
+                hint.innerHTML = `AI triage unavailable — set an API key for any supported provider (<code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, a local <code>OLLAMA_BASE_URL</code> or <code>OLLAMA_ENABLED=true</code>, or <code>CUSTOM_AI_BASE_URL</code>) in <code>.env</code> to enable — see <code>.env.example</code>.`;
             }
             launcher.appendChild(btn);
             launcher.appendChild(hint);
