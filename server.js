@@ -1171,19 +1171,41 @@ app.get('/api/security/scan', async (req, res) => {
 });
 
 // ─── AI-ASSISTED TRIAGE ─────────────────────────────────────────────────────
-// Sends a Red Team / Security Audit finding to Claude and returns a structured
+// Sends a Red Team / Security Audit finding to an LLM and returns a structured
 // plain-English summary: per-item severity, what it means, why it matters,
-// recommended next step. Uses the Replit AI Integrations Anthropic proxy
-// (env vars auto-populated; no user API key required).
+// recommended next step.
+//
+// BYOK (bring your own key): the provider is selectable via TRIAGE_PROVIDER so
+// triage keeps working even when one provider (e.g. Claude) is unavailable or
+// rate-limited. Supported providers:
+//   - anthropic  : Replit AI Integrations proxy, or a direct ANTHROPIC_API_KEY
+//   - openai     : OPENAI_API_KEY (api.openai.com or any OPENAI_BASE_URL override)
+//   - openrouter : OPENROUTER_API_KEY — gateway to hundreds of models, including
+//                  free/open-weight ones (Llama, Mixtral, Qwen, DeepSeek, ...)
+//   - ollama     : fully local/open-source, no API key required
+//                  (https://ollama.com — run `ollama serve` + `ollama pull <model>`)
+//   - custom     : any OpenAI-chat-completions-compatible endpoint
+//                  (LM Studio, vLLM, llama.cpp server, Groq, Together, etc.)
+// TRIAGE_PROVIDER defaults to 'anthropic' when unset, but auto-detects the
+// first configured provider (in the order below) if TRIAGE_PROVIDER itself
+// isn't set and Anthropic isn't configured — so setting just one provider's
+// key is enough to get triage working.
 const TRIAGE_KINDS = new Set([
   'inject', 'subdomain', 'portscan', 'auth', 'audit',
   'headers', 'ssl', 'cve', 'sensitive', 'gitsecrets',
 ]);
-const TRIAGE_MODEL = 'claude-sonnet-4-6';
 const SEVERITIES = ['critical', 'high', 'medium', 'low', 'informational'];
 
+const TRIAGE_PROVIDER_DEFAULTS = {
+  anthropic: { model: 'claude-sonnet-4-6' },
+  openai: { model: 'gpt-4o-mini', baseURL: 'https://api.openai.com/v1' },
+  openrouter: { model: 'meta-llama/llama-3.3-70b-instruct:free', baseURL: 'https://openrouter.ai/api/v1' },
+  ollama: { model: 'llama3.1', baseURL: 'http://localhost:11434/v1' },
+  custom: { model: '', baseURL: '' },
+};
+
 let _anthropicClient = null;
-function getAnthropic() {
+function getAnthropicClient() {
   if (_anthropicClient) return _anthropicClient;
   // Prefer the Replit AI Integrations proxy (no user key required, billed to credits).
   if (process.env.AI_INTEGRATIONS_ANTHROPIC_API_KEY &&
@@ -1200,6 +1222,121 @@ function getAnthropic() {
     return _anthropicClient;
   }
   return null;
+}
+
+function isAnthropicConfigured() {
+  return !!(
+    (process.env.AI_INTEGRATIONS_ANTHROPIC_API_KEY && process.env.AI_INTEGRATIONS_ANTHROPIC_BASE_URL) ||
+    process.env.ANTHROPIC_API_KEY
+  );
+}
+
+// Returns { provider, model, apiKey, baseURL } for a resolved OpenAI-compatible
+// provider, or null if that provider has no usable config. Ollama needs no key.
+function resolveOpenAiCompatConfig(provider) {
+  const d = TRIAGE_PROVIDER_DEFAULTS[provider];
+  if (!d) return null;
+  const model = process.env.TRIAGE_MODEL || d.model;
+  if (provider === 'openai') {
+    const apiKey = process.env.OPENAI_API_KEY;
+    if (!apiKey) return null;
+    return { provider, model, apiKey, baseURL: process.env.OPENAI_BASE_URL || d.baseURL };
+  }
+  if (provider === 'openrouter') {
+    const apiKey = process.env.OPENROUTER_API_KEY;
+    if (!apiKey) return null;
+    return { provider, model, apiKey, baseURL: process.env.OPENROUTER_BASE_URL || d.baseURL };
+  }
+  if (provider === 'ollama') {
+    // Local + open-source: no API key needed, but require an explicit opt-in
+    // (OLLAMA_BASE_URL or OLLAMA_ENABLED=true) so triage doesn't silently report
+    // "configured" against a default localhost URL nobody set up.
+    const ollamaEnabled = (process.env.OLLAMA_ENABLED || '').trim().toLowerCase() === 'true';
+    if (!process.env.OLLAMA_BASE_URL && !ollamaEnabled) return null;
+    return { provider, model, apiKey: process.env.OLLAMA_API_KEY || 'ollama', baseURL: process.env.OLLAMA_BASE_URL || d.baseURL };
+  }
+  if (provider === 'custom') {
+    const baseURL = process.env.CUSTOM_AI_BASE_URL;
+    if (!baseURL) return null;
+    return { provider, model: process.env.CUSTOM_AI_MODEL || model, apiKey: process.env.CUSTOM_AI_API_KEY || 'none', baseURL };
+  }
+  return null;
+}
+
+const TRIAGE_PROVIDER_ORDER = ['anthropic', 'openai', 'openrouter', 'ollama', 'custom'];
+
+// Resolves which provider is actually usable right now. Honors an explicit
+// TRIAGE_PROVIDER pin; otherwise auto-detects the first configured provider,
+// which is what lets a dropped/rate-limited Claude key fail over to whatever
+// BYOK provider *is* set without any code change.
+function resolveTriageProvider() {
+  const pinned = (process.env.TRIAGE_PROVIDER || '').toLowerCase().trim();
+  // An unsupported pin (typo'd provider name) must fail closed, not silently
+  // auto-detect — otherwise a misconfigured TRIAGE_PROVIDER could route
+  // security-triage payloads to a provider the operator never intended.
+  if (pinned && !TRIAGE_PROVIDER_ORDER.includes(pinned)) return null;
+  const order = pinned ? [pinned] : TRIAGE_PROVIDER_ORDER;
+  for (const provider of order) {
+    if (provider === 'anthropic') {
+      if (isAnthropicConfigured()) return { provider: 'anthropic', model: process.env.TRIAGE_MODEL || TRIAGE_PROVIDER_DEFAULTS.anthropic.model };
+    } else {
+      const cfg = resolveOpenAiCompatConfig(provider);
+      if (cfg) return cfg;
+    }
+  }
+  return null;
+}
+
+async function callOpenAiCompat(cfg, system, prompt) {
+  const url = `${cfg.baseURL.replace(/\/+$/, '')}/chat/completions`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${cfg.apiKey}`,
+      ...(cfg.provider === 'openrouter' ? {
+        'HTTP-Referer': 'https://github.com/Jacobcdsmith/MCP-Commander-Console',
+        'X-Title': 'MCP Commander Console',
+      } : {}),
+    },
+    body: JSON.stringify({
+      model: cfg.model,
+      max_tokens: 8192,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: prompt },
+      ],
+    }),
+  });
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => '');
+    const err = new Error(`${cfg.provider} request failed (${resp.status}): ${body.slice(0, 500)}`);
+    err.status = resp.status >= 400 && resp.status < 600 ? resp.status : 502;
+    throw err;
+  }
+  const data = await resp.json();
+  return data?.choices?.[0]?.message?.content || '';
+}
+
+async function runTriageCompletion(prompt) {
+  const resolved = resolveTriageProvider();
+  if (!resolved) return null;
+  const system = 'You output STRICT JSON only. No prose, no markdown fences.';
+  if (resolved.provider === 'anthropic') {
+    const client = getAnthropicClient();
+    if (!client) return null;
+    const message = await client.messages.create({
+      model: resolved.model,
+      max_tokens: 8192,
+      system,
+      messages: [{ role: 'user', content: prompt }],
+    });
+    const block = message.content && message.content[0];
+    const text = block && block.type === 'text' ? block.text : '';
+    return { text, provider: resolved.provider, model: resolved.model };
+  }
+  const text = await callOpenAiCompat(resolved, system, prompt);
+  return { text, provider: resolved.provider, model: resolved.model };
 }
 
 const TRIAGE_KIND_DESCRIPTIONS = {
@@ -1294,12 +1431,16 @@ function extractJson(text) {
 }
 
 app.get('/api/triage/status', (req, res) => {
-  const configured = !!getAnthropic();
+  const resolved = resolveTriageProvider();
   res.json({
-    configured,
-    provider: 'anthropic',
-    model: TRIAGE_MODEL,
-    via: 'replit-ai-integrations',
+    configured: !!resolved,
+    provider: resolved?.provider || null,
+    model: resolved?.model || null,
+    // What's available to switch to via env vars, regardless of what's active now.
+    providers: TRIAGE_PROVIDER_ORDER.map((provider) => ({
+      provider,
+      configured: provider === 'anthropic' ? isAnthropicConfigured() : !!resolveOpenAiCompatConfig(provider),
+    })),
   });
 });
 
@@ -1314,40 +1455,33 @@ app.post('/api/triage', async (req, res) => {
   if (payload === undefined || payload === null) {
     return res.status(400).json({ success: false, error: 'payload is required' });
   }
-  const client = getAnthropic();
-  if (!client) {
-    return res.status(503).json({
-      success: false,
-      error: 'AI triage is not configured on this server.',
-    });
-  }
   const startedAt = Date.now();
   try {
     const prompt = buildTriagePrompt(kind, payload);
-    const message = await client.messages.create({
-      model: TRIAGE_MODEL,
-      max_tokens: 8192,
-      system: 'You output STRICT JSON only. No prose, no markdown fences.',
-      messages: [{ role: 'user', content: prompt }],
-    });
-    const block = message.content && message.content[0];
-    const text = block && block.type === 'text' ? block.text : '';
+    const result = await runTriageCompletion(prompt);
+    if (!result) {
+      return res.status(503).json({
+        success: false,
+        error: 'AI triage is not configured on this server. Set an API key for one supported provider (ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, OLLAMA_BASE_URL or OLLAMA_ENABLED=true, or CUSTOM_AI_BASE_URL) — see .env.example.',
+      });
+    }
     let parsed;
     try {
-      parsed = extractJson(text);
+      parsed = extractJson(result.text);
     } catch (e) {
       logger.error('triage JSON parse failed', e);
       return res.status(502).json({
         success: false,
         error: 'Model returned malformed JSON.',
-        raw: text.slice(0, 4000),
+        raw: result.text.slice(0, 4000),
       });
     }
     const triage = normalizeTriage(parsed);
     res.json({
       success: true,
       kind,
-      model: TRIAGE_MODEL,
+      provider: result.provider,
+      model: result.model,
       durationMs: Date.now() - startedAt,
       triage,
     });
