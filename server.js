@@ -2,7 +2,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { execSync, exec } from "child_process";
+import { execSync, exec, execFileSync } from "child_process";
 import { promises as fs } from "fs";
 import path from "path";
 import os from "os";
@@ -149,6 +149,34 @@ const safeExec = (command, options = {}) => {
   }
 };
 
+// Run a binary with an argv array. No shell is ever spawned, so
+// argument values (paths, patterns, search terms) cannot break out
+// into command syntax. Use this for every tool that takes user input;
+// safeExec above is only for fixed, hard-coded command strings.
+const safeExecFile = (file, args, options = {}) => {
+  try {
+    const result = execFileSync(file, args, {
+      encoding: 'utf8',
+      maxBuffer: 1024 * 1024 * 10, // 10MB buffer
+      ...options
+    });
+    return { success: true, output: result.toString().trim() };
+  } catch (error) {
+    return { success: false, error: error.message, output: (error.stdout || '').toString().trim() };
+  }
+};
+
+// Coerce a user-supplied count/length to a bounded integer. Anything
+// non-numeric (e.g. "6; id #") falls back instead of reaching a command.
+const clampInt = (v, fallback, min, max) => {
+  const n = Number.parseInt(v, 10);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+};
+
+// JS replacement for `| grep -v a | grep -v b | head -N` pipelines.
+const filterLines = (output, exclude = [], limit = Infinity) =>
+  (output || '').split('\n').filter(l => l && !exclude.some(x => l.includes(x))).slice(0, limit).join('\n');
+
 const asyncExec = (command, options = {}) => {
   return new Promise((resolve) => {
     exec(command, {
@@ -191,7 +219,7 @@ const executeTool = async (name, args = {}) => {
 
       case "git_log":
         const { count = 10 } = args || {};
-        const gitLog = safeExec(`git log --oneline -${count}`);
+        const gitLog = safeExecFile("git", ["log", "--oneline", `-${clampInt(count, 10, 1, 1000)}`]);
         return {
           success: true,
           output: gitLog.success ? gitLog.output : `Error: ${gitLog.error}`
@@ -199,8 +227,8 @@ const executeTool = async (name, args = {}) => {
 
       case "git_diff":
         const { file = "", staged = false } = args || {};
-        const diffCmd = `git diff ${staged ? '--staged' : ''} ${file}`.trim();
-        const gitDiff = safeExec(diffCmd);
+        const diffArgs = ["diff", ...(staged ? ["--staged"] : []), ...(file ? ["--", String(file)] : [])];
+        const gitDiff = safeExecFile("git", diffArgs);
         return {
           success: true,
           output: gitDiff.success ?
@@ -377,8 +405,9 @@ const executeTool = async (name, args = {}) => {
           return { success: false, error: "query is required" };
         }
 
-        const grepCmd = `grep -r ${fileExtensions.length ? `--include="*.{${fileExtensions.join(',')}}"` : ''} "${query}" "${searchDir}"`;
-        const result = safeExec(grepCmd);
+        const exts = Array.isArray(fileExtensions) ? fileExtensions.filter(e => /^[A-Za-z0-9]+$/.test(String(e))) : [];
+        const grepArgs = ["-r", ...exts.map(e => `--include=*.${e}`), "-e", String(query), "--", String(searchDir)];
+        const result = safeExecFile("grep", grepArgs);
         return {
           success: true,
           output: result.success ?
@@ -479,8 +508,8 @@ const executeTool = async (name, args = {}) => {
       case "find_files": {
         const { pattern: ffpat, directory: ffdir = ".", maxdepth: ffmax = 5 } = args || {};
         if (!ffpat) return { success: false, error: "pattern is required" };
-        const ff = safeExec(`find "${ffdir}" -maxdepth ${ffmax} -name "${ffpat}" 2>/dev/null | head -100`);
-        return { success: true, output: ff.output || "No files found matching pattern" };
+        const ff = safeExecFile("find", [String(ffdir), "-maxdepth", String(clampInt(ffmax, 5, 0, 32)), "-name", String(ffpat)]);
+        return { success: true, output: filterLines(ff.output, [], 100) || "No files found matching pattern" };
       }
 
       // System info tools
@@ -580,12 +609,14 @@ const executeTool = async (name, args = {}) => {
 
         // World-writable files in project
         const _saDir = (saDir && saDir !== 'null') ? saDir : '.';
-        const ww = safeExec(`find "${_saDir}" -maxdepth 4 -perm /o+w -type f 2>/dev/null | grep -v node_modules | grep -v .git | head -20`);
-        report += `⚠️  WORLD-WRITABLE FILES:\n${ww.output || '✅ None found'}\n\n`;
+        const ww = safeExecFile("find", [String(_saDir), "-maxdepth", "4", "-perm", "/o+w", "-type", "f"]);
+        report += `⚠️  WORLD-WRITABLE FILES:\n${filterLines(ww.output, ['node_modules', '.git'], 20) || '✅ None found'}\n\n`;
 
         // Sensitive file patterns
-        const sf = safeExec(`find "${_saDir}" -maxdepth 5 \\( -name '.env' -o -name '*.pem' -o -name '*.key' -o -name 'id_rsa' -o -name '*.secret' -o -name 'credentials.*' \\) 2>/dev/null | grep -v node_modules | head -20`);
-        report += `🔑 SENSITIVE FILES:\n${sf.output || '✅ None found'}\n\n`;
+        const sfNames = ['.env', '*.pem', '*.key', 'id_rsa', '*.secret', 'credentials.*'];
+        const sfArgs = [String(_saDir), "-maxdepth", "5", "(", ...sfNames.flatMap((n, i) => [...(i ? ["-o"] : []), "-name", n]), ")"];
+        const sf = safeExecFile("find", sfArgs);
+        report += `🔑 SENSITIVE FILES:\n${filterLines(sf.output, ['node_modules'], 20) || '✅ None found'}\n\n`;
 
         // Git history for secrets
         const gs = safeExec(`git log -p --all 2>/dev/null | grep -iE '(password|secret|token|api.?key|private.?key)\\s*[=:]' | head -5`);
@@ -654,8 +685,16 @@ const executeTool = async (name, args = {}) => {
       case "ssl_check": {
         const { hostname: sslHost } = args || {};
         if (!sslHost) return { success: false, error: "hostname is required" };
-        const clean = sslHost.replace(/^https?:\/\//, '').split('/')[0];
-        const r = safeExec(`echo | openssl s_client -connect ${clean}:443 -servername ${clean} 2>/dev/null | openssl x509 -noout -subject -issuer -dates -fingerprint -sha256 2>/dev/null`);
+        const clean = String(sslHost).replace(/^https?:\/\//, '').split('/')[0].split(':')[0];
+        // Hostname only: letters, digits, dots, hyphens; no leading dash/dot.
+        // Anything else (spaces, ;, $, quotes) is rejected, never shelled.
+        if (!/^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(clean) || clean.includes('..')) {
+          return { success: false, error: `Invalid hostname: ${sslHost}` };
+        }
+        const sClient = safeExecFile("openssl", ["s_client", "-connect", `${clean}:443`, "-servername", clean], { input: "" });
+        const r = sClient.output
+          ? safeExecFile("openssl", ["x509", "-noout", "-subject", "-issuer", "-dates", "-fingerprint", "-sha256"], { input: sClient.output })
+          : { success: false, output: "" };
         if (r.success && r.output) {
           const lines = r.output.split('\n');
           const notAfter = lines.find(l => l.includes('notAfter'));
@@ -670,20 +709,24 @@ const executeTool = async (name, args = {}) => {
           }
           return { success: true, output: `SSL Certificate: ${clean}\n${'─'.repeat(50)}\n${r.output}${expiry}` };
         }
-        const curl = safeExec(`curl -vI https://${clean} 2>&1 | grep -E '(SSL|TLS|expire|issuer|subject|certificate|verify)' | head -15`);
-        return { success: true, output: curl.output || `SSL check for ${clean} returned no output — may be HTTP only` };
+        const curl = safeExecFile("curl", ["-vI", "--", `https://${clean}`]);
+        const curlLines = `${curl.output || ''}\n${curl.error || ''}`.split('\n')
+          .filter(l => /(SSL|TLS|expire|issuer|subject|certificate|verify)/.test(l)).slice(0, 15).join('\n');
+        return { success: true, output: curlLines || `SSL check for ${clean} returned no output — may be HTTP only` };
       }
 
       case "scan_sensitive_files": {
         const { directory: ssDir = "." } = args || {};
         const patterns = ['.env', '.env.local', '.env.production', '*.pem', '*.key', '*.p12', '*.pfx', 'id_rsa', 'id_dsa', 'id_ecdsa', '*.secret', 'secrets.*', 'credentials.*', '*.token', 'private_key*', '.netrc', '.htpasswd', 'shadow', 'passwd'];
-        const findPatterns = patterns.map(p => `-name "${p}"`).join(' -o ');
-        const found = safeExec(`find "${ssDir}" -maxdepth 8 \\( ${findPatterns} \\) 2>/dev/null | grep -v node_modules | grep -v .git | head -50`);
+        const findArgs = [String(ssDir), "-maxdepth", "8", "(", ...patterns.flatMap((n, i) => [...(i ? ["-o"] : []), "-name", n]), ")"];
+        const found = filterLines(safeExecFile("find", findArgs).output, ['node_modules', '.git'], 50);
         // Also check for high-entropy strings patterns (base64-like tokens)
-        const tokenScan = safeExec(`grep -rE '[a-zA-Z0-9+/]{40,}={0,2}' --include="*.json" --include="*.env" --include="*.config*" "${ssDir}" 2>/dev/null | grep -v node_modules | grep -v .git | head -10`);
+        const tokenScan = filterLines(
+          safeExecFile("grep", ["-rE", "[a-zA-Z0-9+/]{40,}={0,2}", "--include=*.json", "--include=*.env", "--include=*.config*", "--", String(ssDir)]).output,
+          ['node_modules', '.git'], 10);
         let out = `Sensitive File Scan in: ${ssDir}\n${'─'.repeat(50)}\n`;
-        out += found.output ? `⚠️  FILES FOUND:\n${found.output}\n` : `✅ No sensitive files found\n`;
-        out += `\n📝 HIGH-ENTROPY TOKEN PATTERNS:\n${tokenScan.output || '✅ None detected'}`;
+        out += found ? `⚠️  FILES FOUND:\n${found}\n` : `✅ No sensitive files found\n`;
+        out += `\n📝 HIGH-ENTROPY TOKEN PATTERNS:\n${tokenScan || '✅ None detected'}`;
         return { success: true, output: out };
       }
 
@@ -768,15 +811,10 @@ const executeTool = async (name, args = {}) => {
       case "file_checksum": {
         const { filepath: fcPath } = args || {};
         if (!fcPath) return { success: false, error: "filepath is required" };
-        const algos = [
-          ['MD5', `md5sum "${fcPath}" 2>/dev/null`],
-          ['SHA1', `sha1sum "${fcPath}" 2>/dev/null`],
-          ['SHA256', `sha256sum "${fcPath}" 2>/dev/null`],
-          ['SHA512', `sha512sum "${fcPath}" 2>/dev/null`],
-        ];
+        const algos = [['MD5', 'md5sum'], ['SHA1', 'sha1sum'], ['SHA256', 'sha256sum'], ['SHA512', 'sha512sum']];
         let out = `File Integrity Report: ${fcPath}\n${'─'.repeat(50)}\n`;
-        for (const [algo, cmd] of algos) {
-          const r = safeExec(cmd);
+        for (const [algo, bin] of algos) {
+          const r = safeExecFile(bin, ["--", String(fcPath)]);
           const hash = r.success ? r.output.split(' ')[0] : 'N/A';
           out += `${algo.padEnd(6)}: ${hash}\n`;
         }
@@ -791,40 +829,50 @@ const executeTool = async (name, args = {}) => {
       case "file_strings": {
         const { filepath: fsPath, minLength: fsMin = 6 } = args || {};
         if (!fsPath) return { success: false, error: "filepath is required" };
-        const r = safeExec(`strings -n ${fsMin} "${fsPath}" 2>/dev/null | head -100`);
-        const typeR = safeExec(`file "${fsPath}" 2>/dev/null`);
+        const min = clampInt(fsMin, 6, 1, 64);
+        const r = safeExecFile("strings", ["-n", String(min), "--", String(fsPath)]);
+        const typeR = safeExecFile("file", ["--", String(fsPath)]);
+        const head = filterLines(r.output, [], 100);
         return {
           success: true,
-          output: `File: ${fsPath}\nType: ${typeR.output || 'unknown'}\n${'─'.repeat(50)}\nPrintable Strings (min length ${fsMin}):\n${r.output || 'No printable strings found'}`
+          output: `File: ${fsPath}\nType: ${typeR.output || 'unknown'}\n${'─'.repeat(50)}\nPrintable Strings (min length ${min}):\n${head || 'No printable strings found'}`
         };
       }
 
       case "file_hexdump": {
         const { filepath: fhPath, bytes: fhBytes = 256 } = args || {};
         if (!fhPath) return { success: false, error: "filepath is required" };
-        const r = safeExec(`od -A x -t x1z -N ${fhBytes} "${fhPath}" 2>/dev/null`);
-        return { success: true, output: `Hex dump: ${fhPath} (first ${fhBytes} bytes)\n${'─'.repeat(50)}\n${r.output || 'Hex dump unavailable'}` };
+        const bytes = clampInt(fhBytes, 256, 1, 1048576);
+        const r = safeExecFile("od", ["-A", "x", "-t", "x1z", "-N", String(bytes), "--", String(fhPath)]);
+        return { success: true, output: `Hex dump: ${fhPath} (first ${bytes} bytes)\n${'─'.repeat(50)}\n${r.output || 'Hex dump unavailable'}` };
       }
 
       case "file_type": {
         const { filepath: ftPath } = args || {};
         if (!ftPath) return { success: false, error: "filepath is required" };
-        const r = safeExec(`file "${ftPath}" 2>/dev/null && file -b --mime-type "${ftPath}" 2>/dev/null`);
-        return { success: true, output: r.output || r.error || "file command unavailable" };
+        const r1 = safeExecFile("file", ["--", String(ftPath)]);
+        const r2 = safeExecFile("file", ["-b", "--mime-type", "--", String(ftPath)]);
+        const combined = [r1.output, r2.output].filter(Boolean).join('\n');
+        return { success: true, output: combined || r1.error || "file command unavailable" };
       }
 
       case "recent_files": {
         const { directory: rfDir = ".", days: rfDays = 1 } = args || {};
-        const r = safeExec(`find "${rfDir}" -maxdepth 6 -mtime -${rfDays} -type f 2>/dev/null | grep -v node_modules | grep -v .git | sort | head -60`);
-        // Also get modification times using ls
-        if (r.output) {
-          const withTimes = safeExec(`find "${rfDir}" -maxdepth 6 -mtime -${rfDays} -type f 2>/dev/null | grep -v node_modules | grep -v .git | xargs ls -la 2>/dev/null | sort -k6,7 | head -40`);
+        const days = clampInt(rfDays, 1, 0, 3650);
+        const r = safeExecFile("find", [String(rfDir), "-maxdepth", "6", "-mtime", `-${days}`, "-type", "f"]);
+        const files = filterLines(r.output, ['node_modules', '.git']).split('\n').filter(Boolean).sort().slice(0, 60);
+        if (files.length) {
+          const withTimes = [];
+          for (const f of files.slice(0, 40)) {
+            const st = await fs.stat(f).catch(() => null);
+            withTimes.push(st ? `${st.mtime.toISOString()}  ${f}` : f);
+          }
           return {
             success: true,
-            output: `Files modified in last ${rfDays} day(s) in ${rfDir}:\n${'─'.repeat(50)}\n${withTimes.output || r.output}`
+            output: `Files modified in last ${days} day(s) in ${rfDir}:\n${'─'.repeat(50)}\n${withTimes.join('\n')}`
           };
         }
-        return { success: true, output: `✅ No files modified in last ${rfDays} day(s) in ${rfDir}` };
+        return { success: true, output: `✅ No files modified in last ${days} day(s) in ${rfDir}` };
       }
 
       case "network_connections": {
@@ -877,11 +925,19 @@ const executeTool = async (name, args = {}) => {
       case "log_tail": {
         const { filepath: ltPath, lines: ltLines = 50, search: ltSearch = "" } = args || {};
         if (!ltPath) return { success: false, error: "filepath is required" };
-        const cmd = ltSearch
-          ? `grep -i "${ltSearch}" "${ltPath}" 2>/dev/null | tail -n ${ltLines}`
-          : `tail -n ${ltLines} "${ltPath}" 2>/dev/null`;
-        const r = safeExec(cmd);
-        return { success: true, output: r.output || r.error || `Log file not found: ${ltPath}` };
+        // No subprocess at all: read the file directly. The search term
+        // is a literal case-insensitive substring, never shell or regex
+        // syntax, so it cannot break out into a command.
+        const count = clampInt(ltLines, 50, 1, 1000);
+        let text;
+        try { text = await fs.readFile(path.resolve(String(ltPath)), 'utf8'); }
+        catch { return { success: true, output: `Log file not found: ${ltPath}` }; }
+        let outLines = text.split('\n');
+        if (ltSearch) {
+          const needle = String(ltSearch).toLowerCase();
+          outLines = outLines.filter(l => l.toLowerCase().includes(needle));
+        }
+        return { success: true, output: outLines.slice(-count).join('\n') };
       }
 
       default:
