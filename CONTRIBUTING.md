@@ -15,11 +15,11 @@ evidenced changes land fastest.
 
 - One coherent change per pull request: what it does, why, and how you
   verified it.
-- Run `npm run lint` and `npm run format:check` before opening the PR
-  (`npm run precommit` runs both). Note there is no automated test suite
-  yet (`npm test` is a placeholder); say plainly in the PR what you ran by
-  hand — which transport (stdio/HTTP), which tools you exercised, and the
-  output you saw.
+- Run `npm test`, `npm run lint`, and `npm run format:check` before opening
+  the PR (`npm run precommit` runs lint + format). `npm test` runs the
+  command-injection regression tests; beyond that, say plainly in the PR
+  what you ran by hand — which transport (stdio/HTTP), which tools you
+  exercised, and the output you saw.
 - Tool changes get extra scrutiny. Anything that executes commands, reads
   or writes files, or makes network calls from user/model input must not
   build shell strings from that input; use argument arrays / no-shell
