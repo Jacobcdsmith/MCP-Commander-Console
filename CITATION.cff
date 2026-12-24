@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+authors:
+  - family-names: "Smith"
+    given-names: "Jacob C."
+title: "MCP Commander Console"
+version: "1.0.1"
+license: ISC
+repository-code: "https://github.com/Jacobcdsmith/MCP-Commander-Console"
+abstract: >-
+  MCP server with a cinematic ops dashboard: dual-interface (stdio + HTTP),
+  13 dev/system tools, Docker-scale observability with Grafana and
+  Prometheus.
+keywords:
+  - mcp
+  - model-context-protocol
+  - mcp-server
+  - agent-framework
+  - orchestration
+  - dashboard
