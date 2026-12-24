@@ -9,10 +9,14 @@ design: whoever can call the tools effectively has the server process's
 permissions. The security boundary is therefore **who can reach the server
 and which tools they can invoke**, not the model in the loop.
 
-Known open item: PR #10 (`fix/command-injection`) removes shell execution
-from user-input tools. Until that merges, treat the current `main` as
-carrying a known command-injection weakness in those tools and do not expose
-it beyond a trusted local client. This file will be updated when #10 lands.
+Command execution: user-input tools run binaries with argument arrays
+(`execFileSync`, no shell) or read files directly, so argument values cannot
+break out into shell command syntax (PR #10, merged 2026-12-23, with
+regression tests in `test/command-injection.test.js`). Remaining shell
+strings in `server.js` are fixed, hard-coded commands only. There is no
+path confinement (allowed-root pinning) yet — a caller who can invoke the
+file tools can reach any path the server process can, which is why the
+reachability boundary above matters.
 
 ## Running it safely
 
